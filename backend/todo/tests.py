@@ -5,9 +5,9 @@ from django.contrib.auth.models import User
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.test import APITestCase
 
-from auth_user.models import Profile
 from todo.events import ChangedVia, TadkEventType
 from todo.models import Category, Task
 from todo.producers import TaskRoutingKey
@@ -28,20 +28,36 @@ class TaskAPITestCase(APITestCase):
     def setUpTestData(cls):
         cls.user = User.objects.create_user(username="owner", password="pass")
         cls.other_user = User.objects.create_user(username="stranger", password="pass")
-        cls.profile = Profile.objects.create(user=cls.user)
-        cls.other_profile = Profile.objects.create(user=cls.other_user)
         cls.work = Category.objects.get(slug="work")
         cls.home = Category.objects.get(slug="home")
 
     def setUp(self):
         self.client.force_authenticate(self.user)
+        self._tg_id = None
+
+        def get_user_id(request):
+            if not request.user or not request.user.is_authenticated:
+                raise AuthenticationFailed()
+            return request.user.pk
+
+        def get_tg_id(request):
+            return self._tg_id
+
+        for target, side_effect in (
+            ("core.authentication.get_user_id", get_user_id),
+            ("core.authentication.get_tg_id", get_tg_id),
+        ):
+            patcher = patch(target, side_effect=side_effect)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
         patcher = patch("todo.services.publish", new_callable=AsyncMock)
         self.publish = patcher.start()
         self.addCleanup(patcher.stop)
 
     def make_task(self, creator=None, **kwargs):
         fields = {
-            "creator": creator or self.profile,
+            "creator": creator if creator is not None else self.user.pk,
             "title": "Task",
             "body": "Body",
             "deadline": timezone.now() + timedelta(days=1),
@@ -83,7 +99,7 @@ class AuthenticationTests(TaskAPITestCase):
 class ListTaskTests(TaskAPITestCase):
     def test_returns_only_own_tasks(self):
         own = self.make_task(title="Mine")
-        self.make_task(creator=self.other_profile, title="Not mine")
+        self.make_task(creator=self.other_user.pk, title="Not mine")
 
         response = self.client.get(TASKS_URL)
 
@@ -91,7 +107,7 @@ class ListTaskTests(TaskAPITestCase):
         self.assertEqual([task["pk"] for task in response.data], [own.pk])
 
     def test_returns_empty_list_without_tasks(self):
-        self.make_task(creator=self.other_profile)
+        self.make_task(creator=self.other_user.pk)
 
         response = self.client.get(TASKS_URL)
 
@@ -147,20 +163,10 @@ class CreateTaskTests(TaskAPITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         task = Task.objects.get(pk=response.data["pk"])
-        self.assertEqual(task.creator, self.profile)
+        self.assertEqual(task.creator, self.user.pk)
         self.assertEqual(task.title, "New task")
         self.assertEqual(task.category, self.work)
         self.assertFalse(task.completed)
-
-    def test_creates_profile_for_user_without_one(self):
-        user = User.objects.create_user(username="no_profile", password="pass")
-        self.client.force_authenticate(user)
-
-        response = self.client.post(TASKS_URL, self.task_payload())
-
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        task = Task.objects.get(pk=response.data["pk"])
-        self.assertEqual(task.creator, Profile.objects.get(user=user))
 
     def test_creator_from_payload_is_ignored(self):
         response = self.client.post(
@@ -168,7 +174,7 @@ class CreateTaskTests(TaskAPITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(Task.objects.get(pk=response.data["pk"]).creator, self.profile)
+        self.assertEqual(Task.objects.get(pk=response.data["pk"]).creator, self.user.pk)
 
     def test_read_only_fields_from_payload_are_ignored(self):
         created_at = timezone.now() - timedelta(days=30)
@@ -213,7 +219,7 @@ class RetrieveTaskTests(TaskAPITestCase):
         self.assertEqual(response.data["title"], "Mine")
 
     def test_foreign_task_is_not_found(self):
-        task = self.make_task(creator=self.other_profile)
+        task = self.make_task(creator=self.other_user.pk)
 
         response = self.client.get(task_url(task.pk))
 
@@ -280,10 +286,10 @@ class UpdateTaskTests(TaskAPITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         task.refresh_from_db()
-        self.assertEqual(task.creator, self.profile)
+        self.assertEqual(task.creator, self.user.pk)
 
     def test_foreign_task_is_not_updated(self):
-        task = self.make_task(creator=self.other_profile, title="Not mine")
+        task = self.make_task(creator=self.other_user.pk, title="Not mine")
 
         for method in ("patch", "put"):
             with self.subTest(method=method):
@@ -306,7 +312,7 @@ class DeleteTaskTests(TaskAPITestCase):
         self.assertFalse(Task.objects.filter(pk=task.pk).exists())
 
     def test_foreign_task_is_not_deleted(self):
-        task = self.make_task(creator=self.other_profile)
+        task = self.make_task(creator=self.other_user.pk)
 
         response = self.client.delete(task_url(task.pk))
 
@@ -354,7 +360,7 @@ class TaskStatusActionTests(TaskAPITestCase):
         self.assertIsNone(task.completed_at)
 
     def test_foreign_task_is_not_changed(self):
-        task = self.make_task(creator=self.other_profile)
+        task = self.make_task(creator=self.other_user.pk)
 
         for url in (self.complete_url(task.pk), self.in_progress_url(task.pk)):
             with self.subTest(url=url):
@@ -502,8 +508,7 @@ class CategoryTests(TaskAPITestCase):
 class TaskEventTests(TaskAPITestCase):
     def setUp(self):
         super().setUp()
-        self.profile.tg_id = 777
-        self.profile.save()
+        self._tg_id = 777
 
     def published(self):
         self.publish.assert_awaited_once()
@@ -597,8 +602,7 @@ class TaskEventTests(TaskAPITestCase):
         self.assertIsInstance(event.to_bytes(), bytes)
 
     def test_events_are_published_without_tg_id(self):
-        self.profile.tg_id = None
-        self.profile.save()
+        self._tg_id = None
 
         pk = self.client.post(TASKS_URL, self.task_payload()).data["pk"]
         self.client.patch(task_url(pk), {"completed": True})

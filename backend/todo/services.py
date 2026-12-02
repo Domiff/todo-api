@@ -1,11 +1,9 @@
 from datetime import datetime
 from typing import Any
 
-from django.contrib.auth.models import User
 from django.utils import timezone
 
-from auth_user.models import Profile
-from core.messaging.events import Event
+from core.rabbitmq import Event
 from todo.events import ChangedVia, TadkEventType, TaskData
 from todo.models import Task
 from todo.producers import TaskRoutingKey, publish
@@ -19,11 +17,13 @@ def resolve_completed_at(task: Task, completed: bool) -> datetime | None:
 
 class TaskService:
     @staticmethod
-    def _task_data(task: Task, changed_via: ChangedVia) -> TaskData:
+    def _task_data(
+        task: Task, changed_via: ChangedVia, tg_id: int | None = None
+    ) -> TaskData:
         return TaskData(
             task_id=task.pk,
-            user_id=task.creator.user_id,
-            tg_id=task.creator.tg_id,
+            user_id=task.creator,
+            tg_id=tg_id,
             changed_via=changed_via,
             title=task.title,
             body=task.body,
@@ -41,20 +41,27 @@ class TaskService:
         await publish(event=event, routing_key=routing_key)
 
     async def create(
-        self, user: User, data: dict[str, Any], changed_via: ChangedVia
+        self,
+        user_id: int,
+        data: dict[str, Any],
+        changed_via: ChangedVia,
+        tg_id: int | None = None,
     ) -> Task:
-        profile, _ = await Profile.objects.aget_or_create(user=user)
-        task = await Task.objects.acreate(creator=profile, **data)
+        task = await Task.objects.acreate(creator=user_id, **data)
 
         await self._publish(
             TadkEventType.CREATED_EVENT,
             TaskRoutingKey.CREATED,
-            self._task_data(task, changed_via),
+            self._task_data(task, changed_via, tg_id),
         )
         return task
 
     async def update(
-        self, task: Task, data: dict[str, Any], changed_via: ChangedVia
+        self,
+        task: Task,
+        data: dict[str, Any],
+        changed_via: ChangedVia,
+        tg_id: int | None = None,
     ) -> Task:
         completed_at = resolve_completed_at(task, data.get("completed", task.completed))
         for field, value in data.items():
@@ -65,12 +72,16 @@ class TaskService:
         await self._publish(
             TadkEventType.UPDATED_EVENT,
             TaskRoutingKey.UPDATED,
-            self._task_data(task, changed_via),
+            self._task_data(task, changed_via, tg_id),
         )
         return task
 
     async def set_completed(
-        self, task: Task, completed: bool, changed_via: ChangedVia
+        self,
+        task: Task,
+        completed: bool,
+        changed_via: ChangedVia,
+        tg_id: int | None = None,
     ) -> Task:
         if task.completed == completed:
             return task
@@ -82,12 +93,14 @@ class TaskService:
         await self._publish(
             TadkEventType.UPDATED_EVENT,
             TaskRoutingKey.UPDATED,
-            self._task_data(task, changed_via),
+            self._task_data(task, changed_via, tg_id),
         )
         return task
 
-    async def delete(self, task: Task, changed_via: ChangedVia) -> None:
-        data = self._task_data(task, changed_via)
+    async def delete(
+        self, task: Task, changed_via: ChangedVia, tg_id: int | None = None
+    ) -> None:
+        data = self._task_data(task, changed_via, tg_id)
         await task.adelete()
 
         await self._publish(TadkEventType.DELETED_EVENT, TaskRoutingKey.DELETED, data)
