@@ -1,8 +1,3 @@
-"""
-Security settings (CSRF, cookies, HTTPS).
-https://docs.djangoproject.com/en/6.0/topics/security/
-"""
-
 from core.settings.env import env
 
 CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS")

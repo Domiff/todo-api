@@ -1,10 +1,4 @@
-"""
-Database settings.
-https://docs.djangoproject.com/en/6.0/ref/settings/#databases
-"""
-
 from core.settings.env import env
-
 
 DATABASES = {
     "default": {
