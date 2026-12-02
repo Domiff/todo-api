@@ -1,7 +1,7 @@
 # ToDo API
 
-A **Django REST API** for task management. Users register (from the web app or the Telegram bot), authenticate with **JWT**, and manage tasks
-with categories, deadlines, and completion status.
+A **Django REST API** for task management. Clients call it with a **Bearer JWT** issued by an external identity service (this repo does not
+register users or issue tokens). Tasks have categories, deadlines, priorities and completion status.
 
 ## Features
 
@@ -10,7 +10,7 @@ with categories, deadlines, and completion status.
 - **Priorities**: every task has a priority: low, middle (default) or high.
 - **Categories**: a predefined list (work, study, personal, home, shopping, health, finance, other); a task may have none.
 - **Search**: full-text search over the user's tasks (title and body) with PostgreSQL `tsvector` and a GIN index.
-- **Auth**: Simple JWT (access/refresh, blacklist on rotation); one registration endpoint for the web app and the Telegram bot.
+- **Auth**: validates an external **RS256** access JWT (`Authorization: Bearer …`); user id comes from the `sub` claim, optional `tg_id` for events.
 - **API docs**: OpenAPI schema and **Swagger UI** (drf-spectacular).
 - **Task events**: every create, update or delete publishes an event with the full task to RabbitMQ;
   [todo-bot](https://github.com/Domiff/todo-bot) notifies the owner in Telegram, and todo-ai indexes the task for AI search.
@@ -20,7 +20,7 @@ with categories, deadlines, and completion status.
 | Layer          | Technologies                                                       |
 |----------------|--------------------------------------------------------------------|
 | API            | Django 6, Django REST Framework, async views (adrf), Daphne (ASGI) |
-| Auth           | djangorestframework-simplejwt                                      |
+| Auth           | djangorestframework-simplejwt (verify-only, RS256 public key)      |
 | Database       | PostgreSQL (required: full-text search uses `tsvector`)            |
 | Messaging      | RabbitMQ (aio-pika), events in CloudEvents 1.0 JSON format         |
 | Tooling        | uv, Ruff, pre-commit                                               |
@@ -37,13 +37,10 @@ with categories, deadlines, and completion status.
 │   ├── manage.py
 │   ├── core/                         # Django project (settings, routing, ASGI)
 │   │   ├── asgi.py
-│   │   ├── messaging/                # RabbitMQ client code shared by all apps
-│   │   │   ├── connection.py         # one robust connection + channel per process
-│   │   │   ├── events.py             # Event: CloudEvents envelope, serialized to JSON
-│   │   │   ├── topology.py           # names of exchanges this service publishes to
-│   │   │   └── utils.py              # JSON serialization helpers
+│   │   ├── rabbitmq.py               # RabbitMQ channel, CloudEvents Event, TASKS_EXCHANGE
 │   │   ├── settings/                 # split settings (env, apps, base, database, rabbitmq, ...)
-│   │   ├── urls.py                   # mounts /api/, /auth/, /admin/, /schema/
+│   │   ├── authentication.py         # External JWT validation + claim helpers
+│   │   ├── urls.py                   # mounts /api/, /admin/, /schema/
 │   │   └── wsgi.py
 │   ├── todo/                         # Tasks & categories
 │   │   ├── migrations/
@@ -54,15 +51,6 @@ with categories, deadlines, and completion status.
 │   │   ├── models.py
 │   │   ├── urls.py                   # router: tasks/, categories/; search/
 │   │   └── views.py                  # TaskViewSet (HTTP only), CategoryViewSet, SearchView
-│   └── auth_user/                    # Registration & JWT-facing views
-│       ├── migrations/
-│       ├── admin.py
-│       ├── models.py                 # Profile (tg_id, email)
-│       ├── permissions.py            # IsBot: checks the X-Bot-Key header
-│       ├── serializers.py            # RegisterSerializer, LinkTelegramSerializer
-│       ├── urls.py
-│       └── views.py
-│
 ├── Dockerfile
 ├── Justfile
 ├── docker-compose.yml                # backend only; infrastructure and the proxy are in todo-infrastructure
@@ -91,7 +79,7 @@ Create an env file at the **repository root** (it is gitignored; do not commit s
 | `CSRF_TRUSTED_ORIGINS`                              | Comma-separated origins with scheme for forms and the admin (e.g. `https://api.example.com`) |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Same credentials as in todo-infrastructure's `.env`                          |
 | `POSTGRES_HOST`, `POSTGRES_PORT`                    | `todo-pg` and `5432` in Docker; `127.0.0.1` when running on the host         |
-| `BOT_API_KEY`                                       | Shared secret with todo-bot; without it `tg_id` is rejected                  |
+| `JWT_PUBLIC_KEY`                                    | PEM public key for verifying access JWTs (RS256)                           |
 | `RABBITMQ_USER`, `RABBITMQ_PASSWORD`                | Same credentials as in todo-infrastructure's `.env` (required)               |
 | `RABBITMQ_HOST`, `RABBITMQ_PORT`                    | `todo-rabbitmq` and `5672` in Docker; `127.0.0.1` when running on the host   |
 
@@ -135,7 +123,7 @@ Behind the proxy HTTPS ends at Caddy, and Django learns the original scheme from
    SECURE_SSL_REDIRECT=False
    ```
    The project always uses Postgres, whatever `DJANGO_DEBUG` is: full-text search
-   (`todo/migrations/0014_task_search_vector.py`) needs a `tsvector` column and a GIN index, so
+   (`todo/migrations/0001_squashed_0015.py`) needs a `tsvector` column and a GIN index, so
    `migrate` and the tests need a running Postgres. The other HTTPS settings from the table above
    should be turned off for plain HTTP as well.
    The `RABBITMQ_*` variables have no defaults, so they must be set too. RabbitMQ itself only has
@@ -179,10 +167,10 @@ up and healthy before the backend starts.
    docker compose up -d --build
    ```
 
-4. Apply migrations and create an admin user:
+4. Migrations run automatically when the container starts (`migrate` in the backend command).
+   Create a Django admin user if needed:
 
    ```bash
-   docker compose exec backend python manage.py migrate
    docker compose exec backend python manage.py createsuperuser
    ```
 
@@ -205,8 +193,8 @@ browser ──> todo-caddy ──/static/*──> volume todo-static
 ```
 
 - `STATIC_ROOT` is `backend/static` (`/backend/static` in the container).
-- The external volume `todo-static` is mounted there, and the container runs `collectstatic` before
-  Daphne on every start, so the volume always has the static files of the running version.
+- The external volume `todo-static` is mounted there. On every start the container runs
+  `collectstatic`, then `migrate`, then Daphne, so static files and the DB schema match the running version.
 - Caddy mounts the same volume read-only and serves it.
 
 The `static/` folder on the host is not used by Docker (only `backend/` is copied into the image)
@@ -287,19 +275,20 @@ published with. Breaking changes are meant to get a new event version (`...v2`).
 
 ## API overview
 
-Base URL prefix: `/api/` for tasks, `/auth/` for registration and tokens.
+Base URL prefix: `/api/`.
 
 | Area  | Example paths                                                                                                                                 |
 | ----- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | Tasks | `GET api/tasks/`, `POST api/tasks/`, `GET api/tasks/<id>`, `PUT/PATCH api/tasks/<id>`, `DELETE api/tasks/<id>`, `POST api/tasks/<id>/complete`, `POST api/tasks/<id>/in-progress` |
 | Search | `GET api/search/?query=<text>`                                                                                                        |
 | Categories | `GET api/categories/`, `GET api/categories/<slug>` (read-only)                                                                        |
-| Auth  | `POST auth/register/`, `POST auth/tg/link/`, `POST auth/token/`, `POST auth/token/refresh/`, `POST auth/token/blacklist/`             |
 
-Authorization: every `api/` route requires `Authorization: Bearer <access token>` (`401` without it). `auth/register/`,
-`auth/token/`, `auth/token/refresh/` and `auth/token/blacklist/` are open; `auth/tg/link/` needs both the bearer token and
-`X-Bot-Key`. The access token lives 15 minutes and the refresh token 14 days; refresh tokens rotate, and the old one is
-blacklisted. Requests are throttled: 100 a day for anonymous clients, 1000 a minute for a logged-in user (`429` above the limit).
+**Authentication.** This service does not issue tokens. Every `api/` route expects
+`Authorization: Bearer <access token>` from your identity provider. The token must be signed with **RS256**; the API checks the signature with
+`JWT_PUBLIC_KEY` from `.env`. The integer **`sub`** claim is the task owner (`creator`); optional **`tg_id`** is copied into RabbitMQ events. Invalid or
+missing tokens return `401`. Request throttling: 100/day for anonymous clients, 1000/minute for authenticated users (`429` when exceeded).
+
+Interactive OpenAPI docs reflect the same Bearer scheme.
 
 The trailing slash on task routes is optional: `api/tasks/5` and `api/tasks/5/` both work. `api/search/` needs it: without the
 slash Django answers with a `301` redirect to `api/search/`.
@@ -360,10 +349,6 @@ Errors:
 | `400` | `query` is missing or empty: `{"query": ["This field is required."]}` or `{"query": ["This field may not be blank."]}` |
 | `401` | No bearer token, or the token is invalid or expired                  |
 | `429` | Throttle limit exceeded                                              |
-
-Registration takes `username`, `password` and an optional `email`. A `tg_id` is accepted only from the bot, with a matching
-`X-Bot-Key` header; the same applies to `POST auth/tg/link/`, which links Telegram to the logged-in user. Set the same `BOT_API_KEY`
-in the `.env` of todo-api and todo-bot.
 
 Interactive documentation:
 
