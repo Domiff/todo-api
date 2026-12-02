@@ -1,8 +1,3 @@
-"""
-Application definition.
-https://docs.djangoproject.com/en/6.0/ref/settings/#installed-apps
-"""
-
 INSTALLED_APPS = [
     "unfold",
     "daphne",
@@ -20,5 +15,4 @@ INSTALLED_APPS = [
     "drf_spectacular",
     "corsheaders",
     "todo.apps.TodoConfig",
-    "auth_user.apps.AuthUserConfig",
 ]

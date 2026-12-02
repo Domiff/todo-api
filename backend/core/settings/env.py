@@ -1,13 +1,7 @@
-"""
-Environment variables (django-environ).
-https://django-environ.readthedocs.io/
-"""
-
 from pathlib import Path
 
 import environ
 
-# Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 env = environ.Env(
@@ -32,6 +26,7 @@ env = environ.Env(
     RABBITMQ_HOST=(str),
     RABBITMQ_PORT=(int),
     BOT_API_KEY=(str, ""),
+    JWT_PUBLIC_KEY=(str, ""),
 )
 
 environ.Env.read_env(BASE_DIR.parent / ".env")
