@@ -2,9 +2,7 @@ from enum import StrEnum
 
 from aio_pika import DeliveryMode, Message
 
-from core.messaging.connection import get_channel
-from core.messaging.events import Event
-from core.messaging.topology import TASKS_EXCHANGE
+from core.rabbitmq import TASKS_EXCHANGE, Event, get_channel
 
 
 class TaskRoutingKey(StrEnum):
