@@ -7,7 +7,6 @@ dependencies = [
     "django-cors-headers>=4.9.0",
     "django>=6.0",
     "djangorestframework>=3.16.1",
-    "djangorestframework-simplejwt>=5.5.1",
     "psycopg[binary]>=3.3.2",
     "adrf>=0.1.12",
     "asyncpg>=0.31.0",
@@ -17,6 +16,7 @@ dependencies = [
     "twisted[http2,tls]>=25.5.0",
     "django-environ>=0.14.0",
     "aio-pika>=10.2.1",
+    "httpx>=0.29.0",
 ]
 
 [dependency-groups]

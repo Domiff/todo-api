@@ -26,7 +26,7 @@ env = environ.Env(
     RABBITMQ_HOST=(str),
     RABBITMQ_PORT=(int),
     BOT_API_KEY=(str, ""),
-    JWT_PUBLIC_KEY=(str, ""),
+    AUTH_URL=(str, ""),
 )
 
 environ.Env.read_env(BASE_DIR.parent / ".env")

@@ -26,7 +26,7 @@ class TaskViewSet(ModelViewSet):
 
     async def afilter_queryset(self, queryset):
         queryset = await super().afilter_queryset(queryset)
-        return queryset.filter(creator=get_user_id(self.request)).select_related(
+        return queryset.filter(creator=await get_user_id(self.request)).select_related(
             "category"
         )
 
@@ -38,10 +38,10 @@ class TaskViewSet(ModelViewSet):
     async def perform_acreate(self, serializer: TaskSerializer):
         request = self.request
         serializer.instance = await task_service.create(
-            get_user_id(request),
+            await get_user_id(request),
             serializer.validated_data,
             self.changed_via(),
-            get_tg_id(request),
+            await get_tg_id(request),
         )
 
     async def perform_aupdate(self, serializer: TaskSerializer):
@@ -50,12 +50,14 @@ class TaskViewSet(ModelViewSet):
             serializer.instance,
             serializer.validated_data,
             self.changed_via(),
-            get_tg_id(request),
+            await get_tg_id(request),
         )
 
     async def perform_adestroy(self, instance: Task):
         request = self.request
-        await task_service.delete(instance, self.changed_via(), get_tg_id(request))
+        await task_service.delete(
+            instance, self.changed_via(), await get_tg_id(request)
+        )
 
     @action(detail=True, methods=["post"])
     async def complete(self, request, pk=None):
@@ -63,7 +65,7 @@ class TaskViewSet(ModelViewSet):
             await self.aget_object(),
             True,
             self.changed_via(),
-            get_tg_id(request),
+            await get_tg_id(request),
         )
         return Response(await self.get_serializer(task).adata)
 
@@ -73,7 +75,7 @@ class TaskViewSet(ModelViewSet):
             await self.aget_object(),
             False,
             self.changed_via(),
-            get_tg_id(request),
+            await get_tg_id(request),
         )
         return Response(await self.get_serializer(task).adata)
 
@@ -89,7 +91,7 @@ class SearchView(APIView):
         )
         tasks = (
             Task.objects.filter(
-                creator=get_user_id(request), search_vector=search_query
+                creator=await get_user_id(request), search_vector=search_query
             )
             .annotate(rank=SearchRank(F("search_vector"), search_query))
             .order_by("-rank")

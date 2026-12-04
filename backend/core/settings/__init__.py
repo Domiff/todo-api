@@ -1,4 +1,5 @@
 from core.settings.apps import *
+from core.settings.auth import *
 from core.settings.base import *
 from core.settings.cors import *
 from core.settings.database import *

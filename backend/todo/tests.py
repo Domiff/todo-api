@@ -35,17 +35,17 @@ class TaskAPITestCase(APITestCase):
         self.client.force_authenticate(self.user)
         self._tg_id = None
 
-        def get_user_id(request):
+        async def get_user_id(request):
             if not request.user or not request.user.is_authenticated:
                 raise AuthenticationFailed()
             return request.user.pk
 
-        def get_tg_id(request):
+        async def get_tg_id(request):
             return self._tg_id
 
         for target, side_effect in (
-            ("core.authentication.get_user_id", get_user_id),
-            ("core.authentication.get_tg_id", get_tg_id),
+            ("todo.views.get_user_id", get_user_id),
+            ("todo.views.get_tg_id", get_tg_id),
         ):
             patcher = patch(target, side_effect=side_effect)
             patcher.start()

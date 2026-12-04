@@ -10,7 +10,7 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 - **Priorities**: every task has a priority: low, middle (default) or high.
 - **Categories**: a predefined list (work, study, personal, home, shopping, health, finance, other); a task may have none.
 - **Search**: full-text search over the user's tasks (title and body) with PostgreSQL `tsvector` and a GIN index.
-- **Auth**: validates an external **RS256** access JWT (`Authorization: Bearer …`); user id comes from the `sub` claim, optional `tg_id` for events.
+- **Auth**: forwards `Authorization: Bearer …` to an external auth service (`POST /auth/verify`); user id and optional `tg_id` come from the verify response.
 - **API docs**: OpenAPI schema and **Swagger UI** (drf-spectacular).
 - **Task events**: every create, update or delete publishes an event with the full task to RabbitMQ;
   [todo-bot](https://github.com/Domiff/todo-bot) notifies the owner in Telegram, and todo-ai indexes the task for AI search.
@@ -20,7 +20,7 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 | Layer          | Technologies                                                       |
 |----------------|--------------------------------------------------------------------|
 | API            | Django 6, Django REST Framework, async views (adrf), Daphne (ASGI) |
-| Auth           | djangorestframework-simplejwt (verify-only, RS256 public key)      |
+| Auth           | External auth service via httpx (`AUTH_URL` + `/auth/verify`)      |
 | Database       | PostgreSQL (required: full-text search uses `tsvector`)            |
 | Messaging      | RabbitMQ (aio-pika), events in CloudEvents 1.0 JSON format         |
 | Tooling        | uv, Ruff, pre-commit                                               |
@@ -39,7 +39,7 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 │   │   ├── asgi.py
 │   │   ├── rabbitmq.py               # RabbitMQ channel, CloudEvents Event, TASKS_EXCHANGE
 │   │   ├── settings/                 # split settings (env, apps, base, database, rabbitmq, ...)
-│   │   ├── authentication.py         # External JWT validation + claim helpers
+│   │   ├── authentication.py         # Auth-service verify + user id / tg_id helpers
 │   │   ├── urls.py                   # mounts /api/, /admin/, /schema/
 │   │   └── wsgi.py
 │   ├── todo/                         # Tasks & categories
@@ -79,7 +79,7 @@ Create an env file at the **repository root** (it is gitignored; do not commit s
 | `CSRF_TRUSTED_ORIGINS`                              | Comma-separated origins with scheme for forms and the admin (e.g. `https://api.example.com`) |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Same credentials as in todo-infrastructure's `.env`                          |
 | `POSTGRES_HOST`, `POSTGRES_PORT`                    | `todo-pg` and `5432` in Docker; `127.0.0.1` when running on the host         |
-| `JWT_PUBLIC_KEY`                                    | PEM public key for verifying access JWTs (RS256)                           |
+| `AUTH_URL`                                          | Base URL of the auth service (e.g. `http://auth:8010` in Docker, `http://127.0.0.1:8010` on the host) |
 | `RABBITMQ_USER`, `RABBITMQ_PASSWORD`                | Same credentials as in todo-infrastructure's `.env` (required)               |
 | `RABBITMQ_HOST`, `RABBITMQ_PORT`                    | `todo-rabbitmq` and `5672` in Docker; `127.0.0.1` when running on the host   |
 
@@ -120,6 +120,7 @@ Behind the proxy HTTPS ends at Caddy, and Django learns the original scheme from
    POSTGRES_PASSWORD=change-me
    POSTGRES_HOST=127.0.0.1
    POSTGRES_PORT=5432
+   AUTH_URL=http://127.0.0.1:8010
    SECURE_SSL_REDIRECT=False
    ```
    The project always uses Postgres, whatever `DJANGO_DEBUG` is: full-text search
@@ -284,9 +285,12 @@ Base URL prefix: `/api/`.
 | Categories | `GET api/categories/`, `GET api/categories/<slug>` (read-only)                                                                        |
 
 **Authentication.** This service does not issue tokens. Every `api/` route expects
-`Authorization: Bearer <access token>` from your identity provider. The token must be signed with **RS256**; the API checks the signature with
-`JWT_PUBLIC_KEY` from `.env`. The integer **`sub`** claim is the task owner (`creator`); optional **`tg_id`** is copied into RabbitMQ events. Invalid or
-missing tokens return `401`. Request throttling: 100/day for anonymous clients, 1000/minute for authenticated users (`429` when exceeded).
+`Authorization: Bearer <access token>` from your identity provider. The API forwards that header to
+`AUTH_URL` (`POST /auth/verify`). On success the response body supplies **`id`** (task owner / `creator`)
+and optional **`tg_id`** (copied into RabbitMQ events). Invalid or missing tokens return `401`;
+`403` from the auth service is passed through as `403`. If the auth service is unreachable, the API
+returns `500`. Request throttling: 100/day for anonymous clients, 1000/minute for authenticated
+users (`429` when exceeded).
 
 Interactive OpenAPI docs reflect the same Bearer scheme.
 

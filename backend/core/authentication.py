@@ -1,39 +1,55 @@
-from rest_framework.exceptions import AuthenticationFailed
+import httpx
+from django.conf import settings
+from rest_framework.authentication import BaseAuthentication
+from rest_framework.exceptions import APIException, NotAuthenticated, PermissionDenied
 from rest_framework.request import Request
-from rest_framework_simplejwt.authentication import JWTStatelessUserAuthentication
-from rest_framework_simplejwt.settings import api_settings
-from rest_framework_simplejwt.tokens import UntypedToken
+
+_USER_CACHE_ATTR = "_auth_user"
 
 
-class ExternalJWTAuthentication(JWTStatelessUserAuthentication):
-    """JWT from an external issuer (no SimpleJWT token_type claim)."""
-
-    def get_validated_token(self, raw_token: bytes):
-        return UntypedToken(raw_token)
-
-
-def _require_token(request: Request) -> None:
-    if request.auth is None:
-        raise AuthenticationFailed()
-
-
-def get_user_id(request: Request) -> int:
-    _require_token(request)
-    try:
-        return int(request.auth[api_settings.USER_ID_CLAIM])
-    except (KeyError, TypeError, ValueError) as error:
-        raise AuthenticationFailed(
-            f"Token must contain integer {api_settings.USER_ID_CLAIM} claim."
-        ) from error
-
-
-def get_tg_id(request: Request) -> int | None:
-    if request.auth is None:
+class BearerAuthentication(BaseAuthentication):
+    def authenticate(self, request: Request):
         return None
-    value = request.auth.get("tg_id")
+
+    def authenticate_header(self, request: Request) -> str:
+        return "Bearer"
+
+
+async def get_current_user(request: Request) -> dict:
+    cached = getattr(request, _USER_CACHE_ATTR, None)
+    if cached is not None:
+        return cached
+
+    authorization = request.headers.get("Authorization")
+    if authorization is None:
+        raise NotAuthenticated()
+
+    try:
+        async with httpx.AsyncClient(base_url=settings.AUTH_URL, timeout=5.0) as client:
+            response = await client.post(
+                "/auth/verify", headers={"Authorization": authorization}
+            )
+    except httpx.ConnectError as exc:
+        raise APIException(detail="Auth service is unavailable") from exc
+
+    if response.status_code == 401:
+        raise NotAuthenticated()
+    if response.status_code == 403:
+        raise PermissionDenied()
+
+    user = response.json()
+    setattr(request, _USER_CACHE_ATTR, user)
+    return user
+
+
+async def get_user_id(request: Request) -> int:
+    user = await get_current_user(request)
+    return int(user["id"])
+
+
+async def get_tg_id(request: Request) -> int | None:
+    user = await get_current_user(request)
+    value = user.get("tg_id")
     if value is None:
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError) as error:
-        raise AuthenticationFailed("Token tg_id claim must be an integer.") from error
+    return int(value)
