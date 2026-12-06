@@ -4,7 +4,7 @@ from typing import Any
 from django.utils import timezone
 
 from core.rabbitmq import Event
-from todo.events import ChangedVia, TadkEventType, TaskData
+from todo.events import ChangedVia, TaskEventType, TaskData
 from todo.models import Task
 from todo.producers import TaskRoutingKey, publish
 
@@ -35,7 +35,7 @@ class TaskService:
 
     @staticmethod
     async def _publish(
-        event_type: TadkEventType, routing_key: TaskRoutingKey, data: TaskData
+        event_type: TaskEventType, routing_key: TaskRoutingKey, data: TaskData
     ) -> None:
         event = Event(type=event_type, subject=f"tasks/{data.task_id}", data=data)
         await publish(event=event, routing_key=routing_key)
@@ -50,7 +50,7 @@ class TaskService:
         task = await Task.objects.acreate(creator=user_id, **data)
 
         await self._publish(
-            TadkEventType.CREATED_EVENT,
+            TaskEventType.CREATED_EVENT,
             TaskRoutingKey.CREATED,
             self._task_data(task, changed_via, tg_id),
         )
@@ -70,7 +70,7 @@ class TaskService:
         await task.asave()
 
         await self._publish(
-            TadkEventType.UPDATED_EVENT,
+            TaskEventType.UPDATED_EVENT,
             TaskRoutingKey.UPDATED,
             self._task_data(task, changed_via, tg_id),
         )
@@ -91,7 +91,7 @@ class TaskService:
         await task.asave(update_fields=["completed", "completed_at", "updated_at"])
 
         await self._publish(
-            TadkEventType.UPDATED_EVENT,
+            TaskEventType.UPDATED_EVENT,
             TaskRoutingKey.UPDATED,
             self._task_data(task, changed_via, tg_id),
         )
@@ -103,7 +103,7 @@ class TaskService:
         data = self._task_data(task, changed_via, tg_id)
         await task.adelete()
 
-        await self._publish(TadkEventType.DELETED_EVENT, TaskRoutingKey.DELETED, data)
+        await self._publish(TaskEventType.DELETED_EVENT, TaskRoutingKey.DELETED, data)
 
 
 task_service = TaskService()
