@@ -2,10 +2,11 @@ import asyncio
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
 
-from aio_pika import connect_robust
+from aio_pika import connect_robust, DeliveryMode, Message
 from aio_pika.abc import AbstractChannel, AbstractRobustConnection
 from django.conf import settings
 
@@ -37,6 +38,22 @@ class Event:
 
     def to_bytes(self) -> bytes:
         return json.dumps(asdict(self), default=to_json_value).encode()
+
+
+class TaskRoutingKey(StrEnum):
+    CREATED = "tasks.created"
+    UPDATED = "tasks.updated"
+    DELETED = "tasks.deleted"
+
+
+async def publish(event: Event, routing_key: TaskRoutingKey) -> None:
+    channel = await get_channel()
+    exchange = await channel.get_exchange(name=TASKS_EXCHANGE, ensure=False)
+
+    await exchange.publish(
+        routing_key=routing_key,
+        message=Message(body=event.to_bytes(), delivery_mode=DeliveryMode.PERSISTENT),
+    )
 
 
 async def get_channel() -> AbstractChannel:

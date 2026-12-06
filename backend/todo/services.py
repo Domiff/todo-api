@@ -3,10 +3,9 @@ from typing import Any
 
 from django.utils import timezone
 
-from core.rabbitmq import Event
+from core.rabbitmq import Event, TaskRoutingKey, publish
 from todo.events import ChangedVia, TaskEventType, TaskData
 from todo.models import Task
-from todo.producers import TaskRoutingKey, publish
 
 
 def resolve_completed_at(task: Task, completed: bool) -> datetime | None:
