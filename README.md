@@ -14,6 +14,8 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 - **API docs**: OpenAPI schema and **Swagger UI** (drf-spectacular).
 - **Task events**: every create, update or delete publishes an event with the full task to RabbitMQ;
   [todo-bot](https://github.com/Domiff/todo-bot) notifies the owner in Telegram, and todo-ai indexes the task for AI search.
+- **User events**: a separate worker consumes hard-delete events from [todo-auth](https://github.com/Domiff/todo-auth)
+  and removes that user's tasks (`creator` = user id). Soft delete in todo-auth does not emit an event.
 
 ## Tech stack
 
@@ -35,17 +37,18 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 .
 ├── backend/
 │   ├── manage.py
+│   ├── run_user_events.py            # worker: consume todo-auth user events (separate process)
 │   ├── core/                         # Django project (settings, routing, ASGI)
 │   │   ├── asgi.py
-│   │   ├── rabbitmq.py               # RabbitMQ channel, CloudEvents Event, TASKS_EXCHANGE
+│   │   ├── rabbitmq.py               # publish task events, consume(), CloudEvents Event
 │   │   ├── settings/                 # split settings (env, apps, base, database, rabbitmq, ...)
 │   │   ├── authentication.py         # Auth-service verify + user id / tg_id helpers
 │   │   ├── urls.py                   # mounts /api/, /admin/, /schema/
 │   │   └── wsgi.py
 │   ├── todo/                         # Tasks & categories
 │   │   ├── migrations/
-│   │   ├── events.py                 # task event types and payloads (contract with consumers)
-│   │   ├── producers.py              # publish(), routing keys
+│   │   ├── events.py                 # task and user event types; TaskData payload
+│   │   ├── handlers.py               # handle_user_event: dispatch by event type
 │   │   ├── serializers.py
 │   │   ├── services.py               # TaskService: create/update/complete/delete + event publishing
 │   │   ├── models.py
@@ -150,7 +153,7 @@ Postgres, RabbitMQ, Redis, the Caddy reverse proxy and logging (Grafana, Loki, A
 of this repository. They run in the separate **todo-infrastructure** stack, and this service
 connects to it over the external Docker network **`todo-network`**.
 
-Start order: **todo-infrastructure → todo-api → todo-bot**. This compose file has no `depends_on`
+Start order: **todo-infrastructure → todo-api and todo-auth → todo-bot, todo-ai**. This compose file has no `depends_on`
 on Postgres or RabbitMQ (Compose cannot depend on another project), so the infrastructure must be
 up and healthy before the backend starts.
 
@@ -178,9 +181,10 @@ up and healthy before the backend starts.
 5. Open the API through the proxy: `http://localhost:8080` locally (`SITE_ADDRESS=:8080` in
    todo-infrastructure) or the domain in production.
 
-| Service          | Container      | Port                  | Notes                                                        |
-|------------------|----------------|-----------------------|--------------------------------------------------------------|
-| Backend (Daphne) | `todo-backend` | 8000 (not published)  | Reachable as `todo-backend:8000` from other services in `todo-network` |
+| Service          | Container              | Port                  | Notes                                                        |
+|------------------|------------------------|-----------------------|--------------------------------------------------------------|
+| Backend (Daphne) | `todo-backend`         | 8000 (not published)  | Reachable as `todo-backend:8000` from other services in `todo-network` |
+| User events      | `todo-users-consumer`  | —                     | `python run_user_events.py`; consumes `todo-api.users`       |
 
 ### Static files and the reverse proxy
 
@@ -212,12 +216,17 @@ curl -I http://localhost:8080/static/admin/css/base.css
 
 ## Messaging
 
-The API publishes domain events to RabbitMQ so other services can react without calling the API.
+RabbitMQ connects this service to todo-auth, todo-bot and todo-ai. Exchanges, queues and bindings
+live in todo-infrastructure (`definitions.json`); this repository publishes task events and consumes
+user lifecycle events.
 
-- **Broker**: `todo-rabbitmq` from todo-infrastructure. The connection is opened lazily on the
-  first publish, so the backend starts even if the broker is down, but publishing then fails.
-- **Exchange**: `todo.tasks` (topic, durable). The exchange, queues and bindings are declared by
-  todo-infrastructure (`definitions.json`); this service only publishes.
+- **Broker**: `todo-rabbitmq` from todo-infrastructure. The HTTP backend opens the connection lazily
+  on the first publish, so Daphne starts even if the broker is down, but publishing then fails. The
+  user-events worker needs RabbitMQ at startup.
+
+### Outbound task events
+
+- **Exchange**: `todo.tasks` (topic, durable).
 - **Events** are published for every change, whoever made it. Each consumer decides itself what to
   do with an event (todo-bot, for example, skips users without Telegram and changes made in the bot):
 
@@ -241,7 +250,7 @@ The API publishes domain events to RabbitMQ so other services can react without 
   | `priority`    | int              | 1 (low), 2 (middle) or 3 (high)                                             |
   | `category`    | string           | category slug, an empty string if the task has none                         |
 
-  The payload lives in `todo/events.py`, routing keys in `todo/producers.py` (`TaskRoutingKey`),
+  The payload lives in `todo/events.py`, routing keys in `core/rabbitmq.py` (`TaskRoutingKey`),
   publishing in `todo/services.py` (`TaskService`).
 
 - **Format**: [CloudEvents 1.0](https://cloudevents.io/) JSON, persistent delivery:
@@ -273,6 +282,26 @@ The API publishes domain events to RabbitMQ so other services can react without 
 The event type and payload are a contract with consumers: todo-bot and todo-ai keep their own
 copy of the payload model. Messages already waiting in the queue keep the format they were
 published with. Breaking changes are meant to get a new event version (`...v2`).
+
+### Inbound user events
+
+```
+todo-auth ──> todo.users (topic) ──users.#──> todo-api.users ──> run_user_events.py
+```
+
+todo-auth publishes `todo.user.deleted.v1` with routing key `users.deleted` after a **hard** user
+delete (transactional outbox + relay). The worker `run_user_events.py` calls `consume()` from
+`core/rabbitmq.py` on queue `todo-api.users` and dispatches in `todo/handlers.py`.
+
+| Event type               | Action                                              |
+|--------------------------|-----------------------------------------------------|
+| `todo.user.deleted.v1`   | delete all tasks with `creator` = `data.id`         |
+
+The `data` object matches todo-auth's user snapshot (`id`, `email`, `tg_id`, …); the handler uses
+`id` only. Unknown event types are rejected; failed messages go to `todo-api.users.dlq` (see
+todo-infrastructure).
+
+Run locally with `just run-user-events` or as the `users-consumer` service in Docker Compose.
 
 ## API overview
 

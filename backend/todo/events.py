@@ -9,6 +9,10 @@ class TaskEventType(StrEnum):
     DELETED_EVENT = "todo.task.deleted.v1"
 
 
+class UserEventType(StrEnum):
+    DELETED = "todo.user.deleted.v1"
+
+
 class ChangedVia(StrEnum):
     WEB = "web"
     TELEGRAM = "telegram"

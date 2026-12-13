@@ -1,20 +1,26 @@
 import asyncio
 import json
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
 
-from aio_pika import connect_robust, DeliveryMode, Message
+from aio_pika import DeliveryMode, Message, connect_robust
 from aio_pika.abc import AbstractChannel, AbstractRobustConnection
 from django.conf import settings
 
 TASKS_EXCHANGE = "todo.tasks"
+USERS_QUEUE = "todo-api.users"
 
 _connection: AbstractRobustConnection | None = None
 _channel: AbstractChannel | None = None
 _lock = asyncio.Lock()
+
+Handler = Callable[[bytes], Awaitable[None]]
+logger = logging.getLogger(name=__name__)
 
 
 def to_json_value(value: object):
@@ -46,6 +52,10 @@ class TaskRoutingKey(StrEnum):
     DELETED = "tasks.deleted"
 
 
+def get_event_type(body: bytes) -> str:
+    return json.loads(body)["type"]
+
+
 async def publish(event: Event, routing_key: TaskRoutingKey) -> None:
     channel = await get_channel()
     exchange = await channel.get_exchange(name=TASKS_EXCHANGE, ensure=False)
@@ -54,6 +64,26 @@ async def publish(event: Event, routing_key: TaskRoutingKey) -> None:
         routing_key=routing_key,
         message=Message(body=event.to_bytes(), delivery_mode=DeliveryMode.PERSISTENT),
     )
+
+
+async def consume(handler: Handler, queue_name: str):
+    channel = await get_channel()
+    queue = await channel.get_queue(name=queue_name, ensure=False)
+    await channel.set_qos(prefetch_count=10)
+
+    async with queue.iterator() as iterator:
+        async for message in iterator:
+            try:
+                async with message.process():
+                    await handler(message.body)
+            except Exception:
+                logger.exception(
+                    "Failed to handle message",
+                    extra={
+                        "message_id": message.message_id,
+                        "routing_key": message.routing_key,
+                    },
+                )
 
 
 async def get_channel() -> AbstractChannel:
