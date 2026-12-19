@@ -18,6 +18,24 @@ services:
     command: python run_user_events.py
     restart: unless-stopped
 
+  celery-worker:
+    container_name: todo-celery-worker
+    build:
+      dockerfile: Dockerfile
+    env_file:
+      .env
+    command: celery -A core.celery worker -l info
+    restart: unless-stopped
+
+  celery-beat:
+    container_name: todo-celery-beat
+    build:
+      dockerfile: Dockerfile
+    env_file:
+      .env
+    command: celery -A core.celery beat -l info
+    restart: unless-stopped
+
 volumes:
   todo-static:
     external: true

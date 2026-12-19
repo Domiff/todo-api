@@ -8,3 +8,4 @@ from core.settings.logging import *
 from core.settings.rabbitmq import *
 from core.settings.rest_framework import *
 from core.settings.security import *
+from core.settings.celery import *

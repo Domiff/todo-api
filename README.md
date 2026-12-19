@@ -13,6 +13,7 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 - **Auth**: forwards `Authorization: Bearer …` to an external auth service (`POST /auth/verify`); user id and optional `tg_id` come from the verify response.
 - **API docs**: OpenAPI schema and **Swagger UI** (drf-spectacular).
 - **Task events**: every create, update or delete publishes an event with the full task to RabbitMQ;
+  a Celery Beat job also publishes when a task's deadline has passed.
   [todo-bot](https://github.com/Domiff/todo-bot) notifies the owner in Telegram, and todo-ai indexes the task for AI search.
 - **User events**: a separate worker consumes hard-delete events from [todo-auth](https://github.com/Domiff/todo-auth)
   and removes that user's tasks (`creator` = user id). Soft delete in todo-auth does not emit an event.
@@ -24,7 +25,7 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 | API            | Django 6, Django REST Framework, async views (adrf), Daphne (ASGI) |
 | Auth           | External auth service via httpx (`AUTH_URL` + `/auth/verify`)      |
 | Database       | PostgreSQL (required: full-text search uses `tsvector`)            |
-| Messaging      | RabbitMQ (aio-pika), events in CloudEvents 1.0 JSON format         |
+| Messaging      | RabbitMQ (aio-pika), Celery (worker + beat), events in CloudEvents 1.0 JSON format |
 | Tooling        | uv, Ruff, pre-commit                                               |
 | Infrastructure | Postgres, RabbitMQ, the Caddy reverse proxy and logging live in [todo-infrastructure](#infrastructure) |
 
@@ -40,8 +41,9 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 │   ├── run_user_events.py            # worker: consume todo-auth user events (separate process)
 │   ├── core/                         # Django project (settings, routing, ASGI)
 │   │   ├── asgi.py
+│   │   ├── celery.py                 # Celery app (worker + beat)
 │   │   ├── rabbitmq.py               # publish task events, consume(), CloudEvents Event
-│   │   ├── settings/                 # split settings (env, apps, base, database, rabbitmq, ...)
+│   │   ├── settings/                 # split settings (env, apps, base, database, rabbitmq, celery, ...)
 │   │   ├── authentication.py         # Auth-service verify + user id / tg_id helpers
 │   │   ├── urls.py                   # mounts /api/, /admin/, /schema/
 │   │   └── wsgi.py
@@ -50,13 +52,14 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 │   │   ├── events.py                 # task and user event types; TaskData payload
 │   │   ├── handlers.py               # handle_user_event: dispatch by event type
 │   │   ├── serializers.py
-│   │   ├── services.py               # TaskService: create/update/complete/delete + event publishing
+│   │   ├── services.py               # TaskService: create/update/complete/delete/overdue + event publishing
+│   │   ├── tasks.py                  # Celery: notify_overdue_tasks
 │   │   ├── models.py
 │   │   ├── urls.py                   # router: tasks/, categories/; search/
 │   │   └── views.py                  # TaskViewSet (HTTP only), CategoryViewSet, SearchView
 ├── Dockerfile
 ├── Justfile
-├── docker-compose.yml                # backend only; infrastructure and the proxy are in todo-infrastructure
+├── docker-compose.yml                # backend, users-consumer, celery worker/beat; infrastructure is in todo-infrastructure
 ├── pyproject.toml                    # uv dependency groups: backend, dev
 └── uv.lock
 ```
@@ -185,6 +188,8 @@ up and healthy before the backend starts.
 |------------------|------------------------|-----------------------|--------------------------------------------------------------|
 | Backend (Daphne) | `todo-backend`         | 8000 (not published)  | Reachable as `todo-backend:8000` from other services in `todo-network` |
 | User events      | `todo-users-consumer`  | —                     | `python run_user_events.py`; consumes `todo-api.users`       |
+| Celery worker    | `todo-celery-worker`   | —                     | `celery -A core.celery worker`; runs `notify_overdue_tasks`  |
+| Celery beat      | `todo-celery-beat`     | —                     | `celery -A core.celery beat`; schedules overdue checks       |
 
 ### Static files and the reverse proxy
 
@@ -222,21 +227,25 @@ user lifecycle events.
 
 - **Broker**: `todo-rabbitmq` from todo-infrastructure. The HTTP backend opens the connection lazily
   on the first publish, so Daphne starts even if the broker is down, but publishing then fails. The
-  user-events worker needs RabbitMQ at startup.
+  user-events worker, Celery worker and Celery beat need RabbitMQ at startup. Celery uses the same
+  broker URL (`RABBITMQ_URL`).
 
 ### Outbound task events
 
-- **Exchange**: `todo.tasks` (topic, durable).
+- **Exchange**: `todo.tasks` (topic, durable). Queues `todo-bot.tasks` and `todo-ai.tasks` bind with
+  `tasks.#` in todo-infrastructure, so every routing key below (including `tasks.overdue`) is copied
+  to both consumers.
 - **Events** are published for every change, whoever made it. Each consumer decides itself what to
   do with an event (todo-bot, for example, skips users without Telegram and changes made in the bot):
 
-  | Routing key     | Event type             | Published when                                                                      |
-  |-----------------|------------------------|-------------------------------------------------------------------------------------|
-  | `tasks.created` | `todo.task.created.v1` | a task is created                                                                   |
-  | `tasks.updated` | `todo.task.updated.v1` | a task is updated (PUT / PATCH) or its status changes (`complete` / `in-progress`) |
-  | `tasks.deleted` | `todo.task.deleted.v1` | a task is deleted (`data` holds the task as it was before deletion)                 |
+  | Routing key      | Event type              | Published when                                                                      |
+  |------------------|-------------------------|-------------------------------------------------------------------------------------|
+  | `tasks.created`  | `todo.task.created.v1`  | a task is created                                                                   |
+  | `tasks.updated`  | `todo.task.updated.v1`  | a task is updated (PUT / PATCH) or its status changes (`complete` / `in-progress`) |
+  | `tasks.deleted`  | `todo.task.deleted.v1`  | a task is deleted (`data` holds the task as it was before deletion)                 |
+  | `tasks.overdue`  | `todo.task.overdue.v1`  | Celery Beat finds an incomplete task whose deadline has passed                      |
 
-  All three events carry the same `data` (`TaskData`):
+  All four events carry the same `data` (`TaskData`):
 
   | Field         | Type             | Description                                                                 |
   |---------------|------------------|-----------------------------------------------------------------------------|
@@ -251,7 +260,18 @@ user lifecycle events.
   | `category`    | string           | category slug, an empty string if the task has none                         |
 
   The payload lives in `todo/events.py`, routing keys in `core/rabbitmq.py` (`TaskRoutingKey`),
-  publishing in `todo/services.py` (`TaskService`).
+  publishing in `todo/services.py` (`TaskService`). Overdue events use `changed_via` `web`.
+
+  **Overdue.** Celery Beat runs `todo.tasks.notify_overdue_tasks` every hour
+  (`crontab(minute=0)`, timezone `Europe/Moscow`). The task selects incomplete tasks with
+  `deadline` in the past and `overdue_notified=False`, publishes one event per task, then sets
+  `overdue_notified=True` so the same deadline is not notified again. Changing the deadline resets
+  the flag. `overdue_notified` is internal (not in the HTTP API). Locally:
+
+  ```bash
+  cd backend && uv run celery -A core.celery worker -l info
+  cd backend && uv run celery -A core.celery beat -l info
+  ```
 
 - **Format**: [CloudEvents 1.0](https://cloudevents.io/) JSON, persistent delivery:
 
@@ -301,7 +321,8 @@ The `data` object matches todo-auth's user snapshot (`id`, `email`, `tg_id`, …
 `id` only. Unknown event types are rejected; failed messages go to `todo-api.users.dlq` (see
 todo-infrastructure).
 
-Run locally with `just run-user-events` or as the `users-consumer` service in Docker Compose.
+Run locally with `cd backend && uv run python run_user_events.py` or as the `users-consumer`
+service in Docker Compose.
 
 ## API overview
 

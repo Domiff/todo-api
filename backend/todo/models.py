@@ -26,6 +26,9 @@ class Task(models.Model):
     title = models.CharField(max_length=200, verbose_name="Title")
     body = models.TextField(verbose_name="Body")
     completed = models.BooleanField(default=False, verbose_name="Completed")
+    overdue_notified = models.BooleanField(
+        default=False, verbose_name="Overdue notified"
+    )
     deadline = models.DateTimeField(verbose_name="Deadline")
     priority = models.PositiveSmallIntegerField(
         choices=Priority.choices,

@@ -17,6 +17,8 @@ dependencies = [
     "django-environ>=0.14.0",
     "aio-pika>=10.2.1",
     "httpx>=0.29.0",
+    "celery>=5.7.0",
+    "django-celery-beat>=2.9.0",
 ]
 
 [dependency-groups]

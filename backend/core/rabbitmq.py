@@ -50,6 +50,7 @@ class TaskRoutingKey(StrEnum):
     CREATED = "tasks.created"
     UPDATED = "tasks.updated"
     DELETED = "tasks.deleted"
+    OVERDUE = "tasks.overdue"
 
 
 def get_event_type(body: bytes) -> str:

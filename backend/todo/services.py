@@ -4,7 +4,7 @@ from typing import Any
 from django.utils import timezone
 
 from core.rabbitmq import Event, TaskRoutingKey, publish
-from todo.events import ChangedVia, TaskEventType, TaskData
+from todo.events import ChangedVia, TaskData, TaskEventType
 from todo.models import Task
 
 
@@ -62,6 +62,8 @@ class TaskService:
         changed_via: ChangedVia,
         tg_id: int | None = None,
     ) -> Task:
+        if "deadline" in data and data["deadline"] != task.deadline:
+            task.overdue_notified = False
         completed_at = resolve_completed_at(task, data.get("completed", task.completed))
         for field, value in data.items():
             setattr(task, field, value)
@@ -103,6 +105,14 @@ class TaskService:
         await task.adelete()
 
         await self._publish(TaskEventType.DELETED_EVENT, TaskRoutingKey.DELETED, data)
+
+    async def publish_overdue(self, task: Task) -> None:
+        await self._publish(
+            TaskEventType.OVERDUE_EVENT,
+            TaskRoutingKey.OVERDUE,
+            self._task_data(task, ChangedVia.WEB),
+        )
+        await Task.objects.filter(pk=task.pk).aupdate(overdue_notified=True)
 
 
 task_service = TaskService()
