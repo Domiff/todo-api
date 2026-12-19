@@ -49,7 +49,7 @@ register users or issue tokens). Tasks have categories, deadlines, priorities an
 │   │   └── wsgi.py
 │   ├── todo/                         # Tasks & categories
 │   │   ├── migrations/
-│   │   ├── events.py                 # task and user event types; TaskData payload
+│   │   ├── events.py                 # TaskData payload and ChangedVia
 │   │   ├── handlers.py               # handle_user_event: dispatch by event type
 │   │   ├── serializers.py
 │   │   ├── services.py               # TaskService: create/update/complete/delete/overdue + event publishing
@@ -259,8 +259,10 @@ user lifecycle events.
   | `priority`    | int              | 1 (low), 2 (middle) or 3 (high)                                             |
   | `category`    | string           | category slug, an empty string if the task has none                         |
 
-  The payload lives in `todo/events.py`, routing keys in `core/rabbitmq.py` (`TaskRoutingKey`),
-  publishing in `todo/services.py` (`TaskService`). Overdue events use `changed_via` `web`.
+  The payload lives in `todo/events.py`. Exchange, queue, routing keys and event types live in
+  `core/settings/rabbitmq.py` (`TASKS_EXCHANGE`, `USERS_QUEUE`, `TASK_ROUTING_KEYS`,
+  `TASK_EVENT_TYPES`, `USER_EVENT_TYPES`) and are read via Django `settings`. Publishing is in
+  `todo/services.py` (`TaskService`). Overdue events use `changed_via` `web`.
 
   **Overdue.** Celery Beat runs `todo.tasks.notify_overdue_tasks` every hour
   (`crontab(minute=0)`, timezone `Europe/Moscow`). The task selects incomplete tasks with
@@ -311,7 +313,7 @@ todo-auth ──> todo.users (topic) ──users.#──> todo-api.users ──>
 
 todo-auth publishes `todo.user.deleted.v1` with routing key `users.deleted` after a **hard** user
 delete (transactional outbox + relay). The worker `run_user_events.py` calls `consume()` from
-`core/rabbitmq.py` on queue `todo-api.users` and dispatches in `todo/handlers.py`.
+`core/rabbitmq.py` on `settings.USERS_QUEUE` (`todo-api.users`) and dispatches in `todo/handlers.py`.
 
 | Event type               | Action                                              |
 |--------------------------|-----------------------------------------------------|

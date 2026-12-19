@@ -1,10 +1,11 @@
 from datetime import datetime
 from typing import Any
 
+from django.conf import settings
 from django.utils import timezone
 
-from core.rabbitmq import Event, TaskRoutingKey, publish
-from todo.events import ChangedVia, TaskData, TaskEventType
+from core.rabbitmq import Event, publish
+from todo.events import ChangedVia, TaskData
 from todo.models import Task
 
 
@@ -33,9 +34,7 @@ class TaskService:
         )
 
     @staticmethod
-    async def _publish(
-        event_type: TaskEventType, routing_key: TaskRoutingKey, data: TaskData
-    ) -> None:
+    async def _publish(event_type: str, routing_key: str, data: TaskData) -> None:
         event = Event(type=event_type, subject=f"tasks/{data.task_id}", data=data)
         await publish(event=event, routing_key=routing_key)
 
@@ -49,8 +48,8 @@ class TaskService:
         task = await Task.objects.acreate(creator=user_id, **data)
 
         await self._publish(
-            TaskEventType.CREATED_EVENT,
-            TaskRoutingKey.CREATED,
+            settings.TASK_EVENT_TYPES["created"],
+            settings.TASK_ROUTING_KEYS["created"],
             self._task_data(task, changed_via, tg_id),
         )
         return task
@@ -71,8 +70,8 @@ class TaskService:
         await task.asave()
 
         await self._publish(
-            TaskEventType.UPDATED_EVENT,
-            TaskRoutingKey.UPDATED,
+            settings.TASK_EVENT_TYPES["updated"],
+            settings.TASK_ROUTING_KEYS["updated"],
             self._task_data(task, changed_via, tg_id),
         )
         return task
@@ -92,8 +91,8 @@ class TaskService:
         await task.asave(update_fields=["completed", "completed_at", "updated_at"])
 
         await self._publish(
-            TaskEventType.UPDATED_EVENT,
-            TaskRoutingKey.UPDATED,
+            settings.TASK_EVENT_TYPES["updated"],
+            settings.TASK_ROUTING_KEYS["updated"],
             self._task_data(task, changed_via, tg_id),
         )
         return task
@@ -104,12 +103,16 @@ class TaskService:
         data = self._task_data(task, changed_via, tg_id)
         await task.adelete()
 
-        await self._publish(TaskEventType.DELETED_EVENT, TaskRoutingKey.DELETED, data)
+        await self._publish(
+            settings.TASK_EVENT_TYPES["deleted"],
+            settings.TASK_ROUTING_KEYS["deleted"],
+            data,
+        )
 
     async def publish_overdue(self, task: Task) -> None:
         await self._publish(
-            TaskEventType.OVERDUE_EVENT,
-            TaskRoutingKey.OVERDUE,
+            settings.TASK_EVENT_TYPES["overdue"],
+            settings.TASK_ROUTING_KEYS["overdue"],
             self._task_data(task, ChangedVia.WEB),
         )
         await Task.objects.filter(pk=task.pk).aupdate(overdue_notified=True)

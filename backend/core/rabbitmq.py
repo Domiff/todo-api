@@ -4,16 +4,12 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
 
 from aio_pika import DeliveryMode, Message, connect_robust
 from aio_pika.abc import AbstractChannel, AbstractRobustConnection
 from django.conf import settings
-
-TASKS_EXCHANGE = "todo.tasks"
-USERS_QUEUE = "todo-api.users"
 
 _connection: AbstractRobustConnection | None = None
 _channel: AbstractChannel | None = None
@@ -46,20 +42,13 @@ class Event:
         return json.dumps(asdict(self), default=to_json_value).encode()
 
 
-class TaskRoutingKey(StrEnum):
-    CREATED = "tasks.created"
-    UPDATED = "tasks.updated"
-    DELETED = "tasks.deleted"
-    OVERDUE = "tasks.overdue"
-
-
 def get_event_type(body: bytes) -> str:
     return json.loads(body)["type"]
 
 
-async def publish(event: Event, routing_key: TaskRoutingKey) -> None:
+async def publish(event: Event, routing_key: str) -> None:
     channel = await get_channel()
-    exchange = await channel.get_exchange(name=TASKS_EXCHANGE, ensure=False)
+    exchange = await channel.get_exchange(name=settings.TASKS_EXCHANGE, ensure=False)
 
     await exchange.publish(
         routing_key=routing_key,

@@ -1,8 +1,9 @@
 import json
 import logging
 
+from django.conf import settings
+
 from core.rabbitmq import Handler, get_event_type
-from todo.events import UserEventType
 from todo.models import Task
 
 logger = logging.getLogger(__name__)
@@ -18,7 +19,7 @@ async def _handle_user_deleted(body: bytes) -> None:
 
 
 _HANDLERS: dict[str, Handler] = {
-    UserEventType.DELETED: _handle_user_deleted,
+    settings.USER_EVENT_TYPES["deleted"]: _handle_user_deleted,
 }
 
 
